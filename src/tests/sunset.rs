@@ -303,3 +303,27 @@ fn a_still_window_wakes_for_the_bell_it_owes() {
     let lantern = app.node("day-lantern-0").expect("the block is in Today");
     assert!(lantern["name"].as_str().unwrap().starts_with("Open block: 14:00 – 14:01 · 1 min"), "{lantern}");
 }
+
+#[test]
+fn a_running_block_asks_for_no_frames_between_its_own_but_the_scene_still_fades_as_it_resumes() {
+    /// How many of the next second's frames leave something still easing, so the window must
+    /// draw again at once.
+    fn easing(app: &mut App) -> usize {
+        (0..60).filter(|_| app.rt.frame(STEP)).count()
+    }
+    let veil = |app: &App| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("veil")).unwrap().fill.a;
+    let mut app = App::scene("focus-late");
+    app.wait(RESTYLE);
+    assert_eq!(easing(&mut app), 0, "the sunset moves at its own rate");
+    app.space();
+    let held = veil(&app);
+    // Not `App::space`, which lands every fade.
+    app.rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    for _ in 0..6 {
+        app.rt.frame(STEP);
+    }
+    let fading = veil(&app);
+    assert!(0.0 < fading && fading < held, "the pause's veil fades: {held} to {fading}");
+    app.wait(RESTYLE);
+    assert_eq!((easing(&mut app), veil(&app)), (0, 0.0), "and then the window rests again");
+}

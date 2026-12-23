@@ -22,11 +22,12 @@ mod today;
 mod tray;
 
 use std::cell::{Cell, RefCell};
+use std::mem::{Discriminant, discriminant};
 use std::time::Duration;
 
 use rune::prefs::Prefs;
 use rune::time::{SystemTime, UNIX_EPOCH};
-use rune::{AppHandle, AppSpec, Cx, El, TextEdit, Transition, Tx, el};
+use rune::{AppHandle, AppSpec, Cx, El, Spring, TextEdit, Transition, Tx, el};
 
 use bell::Bells;
 use lantern::Lantern;
@@ -46,6 +47,9 @@ const HEADLESS_EPOCH: f64 = 1_794_405_600.0;
 /// Fine motion (glitter, drift, bobbing) is drawn at this rate; the bell at full rate.
 const MOTION_FPS: f64 = 20.0;
 const BELL_FPS: f64 = 60.0;
+/// After the place, light or dark, or the clock's state changes, the scene eases to its new look
+/// for this long: Rune's calm spring, with room to come to rest.
+const RESTYLE: f64 = 1.0;
 /// A press that travels less than this is a tap, not a drag on the sun.
 const SLOP: f32 = 4.0;
 /// Once a hand lets go of the sun, it takes this long to ease back to the top.
@@ -94,6 +98,17 @@ pub enum Asking {
     Open,
     /// A word was just given; it is acknowledged before the question folds away.
     Noted(Felt),
+}
+
+/// What changes the scene's look all at once, rather than bit by bit as the clock runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Look {
+    place: usize,
+    dark: bool,
+    phase: Phase,
+    clock: Discriminant<Clock>,
+    /// The scene is on screen, not Today.
+    shown: bool,
 }
 
 /// Everything the view shows that changes with the clock alone, so `poll` can tell when the
@@ -147,6 +162,8 @@ pub struct State {
     keyboard: bool,
     /// What the last view drew of the clock-driven state, so the moment it lapses redraws.
     drawn: Cell<Option<Timed>>,
+    /// The scene's look as the last view drew it, and when it last changed.
+    restyled: Cell<Option<(Look, f64)>>,
     /// Whether the window is the key window, and when it last became it.
     key_window: bool,
     activated_at: f64,
@@ -276,6 +293,7 @@ impl State {
             over_controls: false,
             keyboard: false,
             drawn: Cell::new(None),
+            restyled: Cell::new(None),
             key_window: true,
             activated_at: f64::NEG_INFINITY,
             spent: false,
@@ -421,6 +439,22 @@ impl State {
             Clock::Ticking { .. } => Some(MOTION_FPS),
             _ => None,
         }
+    }
+
+    /// Whether the scene should land each change at once. Rune eases every change it sees, and fine
+    /// motion changes the scene before the last easing ends, so easing it would redraw the window
+    /// at the display's full rate, not `MOTION_FPS`. A new look still eases in.
+    fn lands(&self, dark: bool) -> bool {
+        let look = Look {
+            place: self.place,
+            dark,
+            phase: self.timer.phase,
+            clock: discriminant(&self.timer.clock),
+            shown: matches!(self.page, Page::Scene),
+        };
+        let since = self.restyled.get().filter(|(last, _)| *last == look).map_or(self.now, |(_, at)| at);
+        self.restyled.set(Some((look, since)));
+        self.motion() == Some(MOTION_FPS) && self.now - since >= RESTYLE
     }
 
     /// Queues a copy of the whole record for the writer thread, which encodes and writes it as
@@ -676,6 +710,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     tray::sync(s);
     let news = s.heard.replace(s.bells) != s.bells;
     let dark = cx.system_dark();
+    let lands = s.lands(dark);
     // The window as the last layout found it; before the first, the size it opens at.
     // Larger Text zooms the whole view; the scene alone is drawn back at the window's own scale.
     let zoom = s.zoom();
@@ -716,13 +751,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Scene => {
             // One sky through every phase: each boundary is continuous, the bell easing into the
             // break it rings in and every break opening into a dawn, so nothing cross-fades.
+            let painted = scene::view(&scene).key("scene").absolute(0.0, 0.0).origin(0.0, 0.0).scale(1.0 / zoom);
+            let painted = if lands { painted.instant_changes().motion(Spring::NONE) } else { painted };
             let sky = el()
                 .key("sky")
                 .role("none")
                 .absolute(0.0, 0.0)
                 .size(frame.w, frame.h)
                 .on_drag(input::drag)
-                .child(scene::view(&scene).key("scene").absolute(0.0, 0.0).origin(0.0, 0.0).scale(1.0 / zoom));
+                .child(painted);
             let k = theme::Ink::on(scene::ground(&scene));
             // The phase line already says it on the scene, so here the status is only heard.
             let status =
